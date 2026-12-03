@@ -124,14 +124,18 @@ class ScrapingBeeSession(requests.Session):
         headers = kwargs.get('headers', {})
         api_url = "https://app.scrapingbee.com/api/v1"
 
-        max_retries = 3
+        max_retries = 4
         last_error = None
         for attempt in range(max_retries):
-            # Use JS rendering + premium proxy on final attempt (25 credits)
-            if attempt == max_retries - 1:
+            # Use premium proxy + JS on third attempt (25 credits)
+            if attempt == max_retries - 2:
                 api_params["premium_proxy"] = "true"
                 api_params["render_js"] = "true"
                 logger.debug(f"ScrapingBee using premium_proxy + render_js for {url}")
+            # Use stealth proxy on final attempt (100 credits)
+            elif attempt == max_retries - 1:
+                api_params["stealth_proxy"] = "true"
+                logger.debug(f"ScrapingBee using stealth_proxy for {url}")
             try:
                 if method.upper() == 'POST' and data:
                     headers['Content-Type'] = 'application/x-www-form-urlencoded'
