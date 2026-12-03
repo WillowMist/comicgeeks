@@ -1,0 +1,317 @@
+import os
+from datetime import datetime
+from typing import Union
+
+import cloudscraper
+import requests
+from bs4 import BeautifulSoup
+
+from comicgeeks.classes import Character, Creator, Issue, Series, Trade_Paperback
+from comicgeeks.utils import get_series, is_trade_paperback
+
+
+class ScrapingAntSession(requests.Session):
+    """Routes all HTTP requests through ScrapingAnt API to bypass Cloudflare."""
+
+    def __init__(self, api_key: str):
+        super().__init__()
+        self.scrapingant_api_key = api_key
+        self.authenticated = False
+
+    def request(self, method, url, **kwargs):
+        api_params = {
+            "url": url,
+            "x-api-key": self.scrapingant_api_key,
+            "transparent_status_code": "true",
+        }
+
+        if self.cookies:
+            cookie_str = ";".join(f"{c.name}={c.value}" for c in self.cookies)
+            api_params["cookies"] = cookie_str
+
+        req_cookies = kwargs.pop('cookies', None)
+        if req_cookies:
+            extra = []
+            if isinstance(req_cookies, dict):
+                extra.extend(f"{k}={v}" for k, v in req_cookies.items())
+            elif isinstance(req_cookies, requests.cookies.CookieJar):
+                extra.extend(f"{c.name}={c.value}" for c in req_cookies)
+            if extra:
+                extra_str = ";".join(extra)
+                api_params["cookies"] = (
+                    api_params["cookies"] + ";" + extra_str
+                    if api_params.get("cookies")
+                    else extra_str
+                )
+
+        data = kwargs.pop('data', None)
+        headers = kwargs.get('headers', {})
+        api_url = "https://api.scrapingant.com/v2/general"
+
+        if method.upper() == 'POST' and data:
+            headers['Ant-Content-Type'] = 'application/x-www-form-urlencoded'
+            resp = super().request('POST', api_url, params=api_params, data=data, headers=headers, **kwargs)
+        else:
+            resp = super().request('GET', api_url, params=api_params, headers=headers, **kwargs)
+
+        resp.url = url
+        return resp
+
+
+class Comic_Geeks:
+    """League of Comic Geeks client
+
+    Attributes:
+        ci_session (str): Cookie ci_session of League of Comic Geeks
+    """
+
+    def __init__(self, ci_session: str = None) -> None:
+        scrapingant_key = os.getenv('SCRAPINGANT_API_KEY')
+        if scrapingant_key:
+            self._session = ScrapingAntSession(scrapingant_key)
+        else:
+            self._session = cloudscraper.create_scraper()
+        self._session.headers.update(
+            {
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:131.0) Gecko/20100101 Firefox/131.0",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Accept-Encoding": "gzip, deflate",
+                "DNT": "1",
+                "Connection": "keep-alive",
+                "Upgrade-Insecure-Requests": "1",
+                "Sec-Fetch-Dest": "document",
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Site": "none",
+                "Sec-Fetch-User": "?1",
+                "Cache-Control": "max-age=0",
+            }
+        )
+        if ci_session:
+            self._session.cookies.set("ci_session", ci_session)
+            self._session.authenticated = True
+        else:
+            self._session.authenticated = False
+
+    def login(self, username: str, password: str) -> bool:
+        """Login to League of Comic Geeks
+
+        Args:
+            username (str): Username
+            password (str): Password
+
+        Returns:
+            str: ci_session cookie
+        """
+        url = "https://leagueofcomicgeeks.com/login"
+        r = self._session.post(url, data={"username": username, "password": password})
+        r.raise_for_status()
+        ci_session = self._validate_session(r.cookies.get("ci_session"))
+        if ci_session:
+            self._session.authenticated = True
+            return True
+        else:
+            self._session.authenticated = False
+            return False
+
+    def _validate_session(self, ci_session: str = None) -> bool:
+        """Check if session is valid.
+        Make a request to the main page and if is redirected to the dashboard, the session is valid.
+        """
+        if ci_session is None or ci_session == "":
+            return False
+        try:
+            r = self._session.get(
+                "https://leagueofcomicgeeks.com/", cookies={"ci_session": ci_session}
+            )
+            if r.status_code == 200 and "dashboard" in r.url:
+                return True
+        except:
+            pass
+        self._session.cookies.clear()
+        return False
+
+    def search_series(self, query: str) -> list[Series]:
+        """Search series by name
+
+        Args:
+            query (str): Series name
+
+        Returns:
+            list (Series): List of series
+        """
+        query = query.strip().lower().replace(" ", "+")
+        url = f"https://leagueofcomicgeeks.com/comic/get_comics?&list=search&list_option=series&view=thumbs&title={query}&order=alpha-asc&format[]=1&format[]=6"
+        r = self._session.get(url)
+        r.raise_for_status()
+        r = r.json()
+        if r["count"] == 0:
+            return []
+
+        soup = BeautifulSoup(r["list"], features="lxml")
+        content = soup.find(id="comic-list-block")
+        comics = content.find_all("li")
+        data = get_series(comics, Series, self._session)
+        return data
+
+    def search_creator(self, query: str) -> list[Creator]:
+        """Search series by name
+
+        Args:
+            query (str): Series name
+
+        Returns:
+            list (Series): List of series
+        """
+        query = query.strip().lower().replace(" ", "+")
+        url = f"https://leagueofcomicgeeks.com/search/creators?keyword={query}"
+        r = self._session.get(url)
+        r.raise_for_status()
+        soup = BeautifulSoup(r.content, features="lxml")
+        content = soup.find(class_="comic-series-thumb-list")
+        if content is None:
+            return []
+        data = []
+        for item in content.findAll("li"):
+            creator_id = int(item.find("a")["href"].split("/")[2])
+            creator = Creator(creator_id, self._session)
+            creator.name = item.find(class_="title").text.strip()
+            creator.url = item.find("a")["href"]
+            if item.find("img"):
+                creator.image = item.find("img")["src"]
+            data.append(creator)
+        return data
+
+    def search_character(self, query: str) -> list[Character]:
+        query = query.strip().lower().replace(" ", "+")
+        url = f"https://leagueofcomicgeeks.com/search/characters?keyword={query}"
+        r = self._session.get(url)
+        r.raise_for_status()
+        soup = BeautifulSoup(r.content, features="lxml")
+        content = soup.find(class_="character-thumb-list")
+        if content is None:
+            return []
+        data = []
+        for item in content.findAll("li"):
+            character_id = int(item.find("a")["href"].split("/")[2])
+            character = Character(character_id, self._session)
+            character.name = item.find(class_="title").text.strip()
+            character.url = item.find("a")["href"]
+            character.real_name = (
+                item.find(class_="publisher").text.strip()
+                if item.find(class_="publisher")
+                else ""
+            )
+            if item.find(class_="series"):
+                character.publisher, character.universe = item.find(
+                    class_="series"
+                ).text.split("·")
+            if item.find("img"):
+                character.image = item.find("img")["data-src"]
+            data.append(character)
+        return data
+
+    def new_releases(self, date: datetime = "now") -> list[Issue]:
+        """Get this week new releases
+
+        Args:
+            date (datetime): Date to get new releases
+
+        Returns:
+            list (Issue): List of issues
+        """
+        if date == "now":
+            date = datetime.now()
+        date = f"{date.month}/{date.day}/{date.year}"
+
+        url = f"https://leagueofcomicgeeks.com/comic/get_comics?list=releases&view=thumbs&format[]=1%2C6&date_type=week&date={date}&order=pulls"
+        r = self._session.get(url).json()
+        if r["count"] == 0:
+            return []
+
+        soup = BeautifulSoup(r["list"], features="lxml")
+        content = soup.find(id="comic-list-block")
+        comics = content.find_all("li")
+        data = []
+        for comic in comics:
+            a = comic.find("a")
+            price = (
+                float(comic.find(class_="price").text.split("·")[1].strip()[1::])
+                if comic.find(class_="price")
+                else "Unknown"
+            )
+            pulls = comic["data-pulls"]
+            rating = comic["data-community"]
+            name = comic.find(class_="title").text.strip()
+            issue_id = int(a["href"].split("/")[2])
+            url = a["href"]
+            store_date = comic.find(class_="date")["data-date"]
+            publisher = comic.find(class_="publisher").text.strip()
+            cover = comic.find("img")["data-src"]
+            community = {"rating": rating, "pull": pulls}
+
+            issue = Issue(
+                issue_id=issue_id,
+                session=self._session,
+            )
+
+            issue.name = name
+            issue.url = url
+            issue.store_date = store_date
+            issue.price = price
+            issue.publisher = publisher
+            issue.cover = cover
+            issue.community = community
+            data.append(issue)
+        return data
+
+    def series_info(self, series_id: int) -> Series:
+        """Get series info by id
+
+        Args:
+            series_id (int): series id
+
+        Returns:
+            Series: Series class
+        """
+        return Series(series_id, self._session)
+
+    def issue_info(self, issue_id: int, url: str = None) -> Union[Issue, Trade_Paperback]:
+        """Get issue info by id
+
+        Args:
+            issue_id (int): issue id
+            url (str): optional URL slug for the issue
+
+        Returns:
+            Issue | Trade_Paperback: Issue object
+        """
+        if is_trade_paperback(issue_id):
+            issue = Trade_Paperback(issue_id, self._session)
+        else:
+            issue = Issue(issue_id, self._session)
+        if url:
+            issue.url = url
+        return issue
+
+    def creator_info(self, creator_id: int) -> Creator:
+        """Get creator info by id
+
+        Args:
+            creator_id (int): creator id
+
+        Returns:
+            Creator: Creator object
+        """
+        return Creator(creator_id, self._session)
+
+    def character_info(self, character_id: int) -> Character:
+        """Get character info by id
+
+        Args:
+            character_id (int): character id
+
+        Returns:
+            Character: Character object
+        """
+        return Character(character_id, self._session)
